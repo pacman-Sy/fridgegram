@@ -12,8 +12,8 @@ use crate::models::*;
 use crate::parse;
 use crate::settings::Settings;
 use crate::util::{
-    now_secs, random_hex, random_token, read_bounded, sanitize_media_id, sanitize_reel_id,
-    sanitize_user_id, sanitize_username, write_atomic,
+    base64_encode, now_secs, random_hex, random_token, read_bounded, sanitize_media_id,
+    sanitize_reel_id, sanitize_user_id, sanitize_username, write_atomic,
 };
 
 const SESSION_FILE: &str = "session.json";
@@ -491,6 +491,13 @@ impl Engine {
                     }
                 }
             }
+            // sessionid is `<user id>%3A<secret>`; the user id is the piece the
+            // IGT authorization header is built from when ds_user_id is absent.
+            if jar.get("ds_user_id").is_none() {
+                if let Some(user_id) = session_user_id(&session_id) {
+                    jar.set("ds_user_id", &user_id, "instagram.com", "/");
+                }
+            }
             if jar.get("csrftoken").is_none() {
                 jar.set("csrftoken", &random_hex(16), "instagram.com", "/");
             }
@@ -735,6 +742,10 @@ impl Engine {
     }
 
     fn complete_login(&self, user: UserSummary) {
+        if !user.id.is_empty() {
+            self.cookie_jar()
+                .set("ds_user_id", &user.id, "instagram.com", "/");
+        }
         *self.state() = State { user: Some(user) };
         *self.pending() = None;
         // A write failure does not invalidate the live session; the user simply
@@ -830,6 +841,55 @@ impl Engine {
             ("IG-INTENDED-USER-ID".into(), intended),
             ("X-IG-Capabilities".into(), "3brTv10=".into()),
         ]
+        .into_iter()
+        .chain(
+            self.authorization_header()
+                .map(|auth| {
+                    // Modern mobile sessions authenticate with this header; cookies
+                    // alone are treated as unauthenticated on several endpoints.
+                    vec![("Authorization".to_string(), auth)]
+                })
+                .unwrap_or_default(),
+        )
+        .chain(if user_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![("IG-U-DS-USER-ID".to_string(), user_id.clone())]
+        })
+        .collect()
+    }
+
+    /// `Bearer IGT:2:<base64 of the session claim>`. Instagram's app builds
+    /// this from the sessionid and user id it stores at login; replaying an
+    /// imported session needs the same header or authenticated calls fail with
+    /// a bare `status: fail`.
+    fn authorization_header(&self) -> Option<String> {
+        #[derive(Serialize)]
+        struct Claim<'a> {
+            ds_user_id: &'a str,
+            sessionid: &'a str,
+            should_use_header_over_cookies: bool,
+        }
+        let jar = self.cookie_jar();
+        let sessionid = jar.get("sessionid")?;
+        let owned;
+        let ds_user_id = match jar.get("ds_user_id") {
+            Some(value) => value,
+            None => {
+                owned = session_user_id(sessionid)?;
+                owned.as_str()
+            }
+        };
+        if ds_user_id.is_empty() {
+            return None;
+        }
+        let claim = serde_json::to_vec(&Claim {
+            ds_user_id,
+            sessionid,
+            should_use_header_over_cookies: true,
+        })
+        .ok()?;
+        Some(format!("Bearer IGT:2:{}", base64_encode(&claim)))
     }
 
     fn persist(&self) -> Result<()> {
@@ -894,6 +954,14 @@ fn normalize_session_id(raw: &str) -> Result<String> {
     Ok(value.to_string())
 }
 
+/// Leading user id of a sessionid cookie (`<id>%3A<secret>` or `<id>:<secret>`).
+fn session_user_id(sessionid: &str) -> Option<String> {
+    let value = sessionid.trim();
+    let end = value.find(['%', ':']).unwrap_or(value.len());
+    let prefix = &value[..end];
+    (!prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())).then(|| prefix.to_string())
+}
+
 /// Split a pasted cookie header into `(name, value)` pairs. Accepts both a
 /// bare `sessionid` value and a full `sessionid=...; csrftoken=...` string.
 fn cookie_pairs(raw: &str) -> Vec<(String, String)> {
@@ -928,6 +996,20 @@ mod tests {
 
         let reloaded = Engine::new(data, cache).unwrap();
         assert_eq!(reloaded.settings(), settings);
+    }
+
+    #[test]
+    fn builds_igt_authorization_from_session() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().join("data"), root.path().join("cache")).unwrap();
+        let id = format!("42424242%3A{}", "s".repeat(40));
+        engine
+            .cookie_jar()
+            .set("sessionid", &id, "instagram.com", "/");
+        let auth = engine.authorization_header().unwrap();
+        assert!(auth.starts_with("Bearer IGT:2:"));
+        let headers = engine.device_headers();
+        assert!(headers.iter().any(|(k, _)| k == "Authorization"));
     }
 
     #[test]

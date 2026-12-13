@@ -297,6 +297,16 @@ impl HttpClient {
             .map(str::to_string)
             .collect();
         self.jar().ingest(host, &set_cookies);
+        // Instagram rotates the mid cookie through this header; keeping the
+        // jar in step keeps X-Mid valid on later requests.
+        if let Some(mid) = response
+            .header("ig-set-x-mid")
+            .map(str::trim)
+            .filter(|mid| !mid.is_empty())
+        {
+            let mid = mid.to_string();
+            self.jar().set("mid", &mid, host, "/");
+        }
 
         let text = read_limited(response.into_reader(), MAX_JSON_BYTES)?;
         let trimmed = text.trim();
@@ -332,15 +342,30 @@ fn host_of(url: &str) -> &str {
 }
 
 fn extract_message(value: &Value) -> Option<String> {
-    for key in ["message", "error_type", "error", "detail"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str) {
-            let text = text.trim();
-            if !text.is_empty() {
-                return Some(text.to_string());
-            }
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let message = field("message");
+    let error_type = field("error_type");
+    match (message, error_type) {
+        (Some(message), Some(kind)) if !message.eq_ignore_ascii_case(&kind) => {
+            Some(format!("{message} ({kind})"))
         }
+        (Some(message), _) => Some(message),
+        (None, Some(kind)) => Some(kind),
+        (None, None) => field("error").or_else(|| field("detail")),
     }
-    None
+}
+
+/// Short body excerpt for errors Instagram sends with no message at all.
+fn value_excerpt(value: &Value) -> String {
+    let text = value.to_string();
+    text.chars().take(280).collect()
 }
 
 fn checkpoint_url(value: &Value) -> Option<String> {
@@ -378,7 +403,8 @@ fn check_api_status(value: Value) -> Result<Value> {
                 url: Some(url),
             });
         }
-        let message = message.unwrap_or_else(|| "request failed".into());
+        let message =
+            message.unwrap_or_else(|| format!("request failed: {}", value_excerpt(&value)));
         if message == "login_required" || message == "user_required" {
             return Err(Error::AuthRequired);
         }
@@ -397,7 +423,7 @@ fn map_http_error(status: u16, value: &Value, raw: &str) -> Error {
     let message = extract_message(value).unwrap_or_else(|| {
         let text = raw.trim();
         if text.is_empty() {
-            "request failed".to_string()
+            format!("request failed: {}", value_excerpt(value))
         } else {
             text.chars().take(300).collect()
         }
