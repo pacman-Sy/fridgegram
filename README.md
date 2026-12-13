@@ -23,8 +23,9 @@ fork and contains no FeurStagram code. See [NOTICE](NOTICE).
 - **Ghost story views.** Optional; opens stories without reporting the view.
 - **Hide like counts.** Optional; removes engagement totals at the surface.
 - **Global grayscale.** Optional; desaturates every image.
-- **Password or session-cookie auth.** Supports two-factor verification and
-  importing an existing `sessionid` cookie.
+- **Password, in-app browser, or session-cookie auth.** The browser tab opens
+  Instagram's own login page in a sandboxed `WebView` and lifts the session
+  cookie automatically once it is set. Two-factor works on every path.
 - **Everything client-side.** Session cookies, settings and the image cache
   stay in the app's private storage.
 
@@ -109,6 +110,9 @@ scripts/check.sh    # fmt, clippy (deny warnings), tests
   to the web AJAX login, which is the path that survives the current
   `needs_upgrade` gate. Accounts with device verification should still use the
   `sessionid` cookie path, which is the most reliable route.
+- The browser tab performs that cookie path for you: a `WebView` limited to
+  `instagram.com` hosts holds the login page, and the `sessionid` it sets is
+  imported without leaving the app.
 - Instagram's private API is undocumented and changes. Parsing is intentionally
   tolerant (every field optional, unknown fields ignored), but a server-side
   break can still require a parser update.

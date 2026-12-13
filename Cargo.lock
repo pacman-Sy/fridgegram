@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "ig-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ig-core",
  "jni",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "ig-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image",
  "rand",

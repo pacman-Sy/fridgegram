@@ -67,7 +67,13 @@ fun AuthScreen(viewModel: AppViewModel) {
     var password by remember { mutableStateOf("") }
     var cookie by remember { mutableStateOf("") }
     var reveal by remember { mutableStateOf(false) }
+    var browserOpen by remember { mutableStateOf(false) }
     val pending = viewModel.pendingTwoFactor
+
+    if (browserOpen) {
+        BrowserLoginScreen(viewModel, onClose = { browserOpen = false })
+        return
+    }
 
     Box(
         modifier = Modifier
@@ -114,10 +120,15 @@ fun AuthScreen(viewModel: AppViewModel) {
                     modifier = Modifier.weight(1f),
                 ) { mode = AuthMode.Password }
                 ModeTab(
-                    label = "SESSION COOKIE",
+                    label = "COOKIE",
                     selected = mode == AuthMode.Cookie,
                     modifier = Modifier.weight(1f),
                 ) { mode = AuthMode.Cookie }
+                ModeTab(
+                    label = "BROWSER",
+                    selected = mode == AuthMode.Browser,
+                    modifier = Modifier.weight(1f),
+                ) { mode = AuthMode.Browser }
             }
             Spacer(Modifier.height(28.dp))
 
@@ -218,6 +229,22 @@ fun AuthScreen(viewModel: AppViewModel) {
                         enabled = cookie.isNotBlank(),
                         busy = viewModel.authBusy,
                     ) { viewModel.signInWithSession(cookie.trim()) }
+                }
+
+                AuthMode.Browser -> {
+                    Text(
+                        text = "Instagram's own login page, inside the app. Sign in there " +
+                            "and the session cookie is grabbed and handed to the engine " +
+                            "the moment it is set.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Muted,
+                    )
+                    Spacer(Modifier.height(22.dp))
+                    PrimaryButton(
+                        label = "Open instagram login",
+                        modifier = Modifier.fillMaxWidth(),
+                        busy = viewModel.authBusy,
+                    ) { browserOpen = true }
                 }
             }
 
@@ -321,4 +348,4 @@ private fun ModeTab(
     }
 }
 
-private enum class AuthMode { Password, Cookie }
+private enum class AuthMode { Password, Cookie, Browser }
