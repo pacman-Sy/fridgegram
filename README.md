@@ -84,6 +84,16 @@ Output: `android/app/build/outputs/apk/debug/app-debug.apk`.
 The script builds `ig_android` for `arm64-v8a`, `armeabi-v7a` and `x86_64`,
 copies the libraries into `android/app/src/main/jniLibs/`, then runs Gradle.
 
+### Install
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+The APK is signed with the debug keystore so it can be sideloaded. `minSdk`
+is 26 (Android 8.0); `targetSdk` is 35. The native libraries are linked with
+16 KB page alignment, so the build installs on Android 15+ devices.
+
 ### Host checks
 
 ```bash
