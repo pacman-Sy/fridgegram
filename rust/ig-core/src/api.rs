@@ -62,6 +62,9 @@ struct PersistedState {
 struct PendingTwoFactor {
     username: String,
     identifier: String,
+    /// `true` when the challenge was issued by the web login endpoint and must
+    /// be answered on the same surface.
+    web: bool,
 }
 
 struct State {
@@ -167,6 +170,24 @@ impl Engine {
             return Err(Error::Invalid("enter your password".into()));
         }
 
+        // Instagram gated the legacy mobile login behind its CAA/bloks flow in
+        // late 2026: old profiles get `needs_upgrade` before the password is
+        // even checked. The web AJAX endpoint still accepts the documented
+        // browser `enc_password` form, so it is the fallback that actually
+        // completes a password login.
+        match self.login_mobile(username, password) {
+            Ok(response) => Ok(response),
+            Err(mobile_error) => match self.login_browser(username, password) {
+                Ok(response) => Ok(response),
+                // The fallback could not even start; the mobile error is the
+                // useful one then (wrong password, challenge, version gate).
+                Err(Error::Network(_)) | Err(Error::Http { status: 429, .. }) => Err(mobile_error),
+                Err(browser_error) => Err(browser_error),
+            },
+        }
+    }
+
+    fn login_mobile(&self, username: &str, password: &str) -> Result<LoginResponse> {
         let timestamp = now_secs();
         let encrypted = self.http.encrypt_password(password, timestamp);
         let form = vec![
@@ -201,6 +222,7 @@ impl Engine {
                     .clone()
                     .unwrap_or_else(|| username.to_string()),
                 identifier,
+                web: false,
             });
             let _ = self.persist();
             return Ok(response);
@@ -214,6 +236,132 @@ impl Engine {
         Ok(response)
     }
 
+    /// Password login on `www.instagram.com/api/v1/web/accounts/login/ajax/`.
+    /// On success Instagram sets `sessionid` on `.instagram.com`; the mobile
+    /// API then validates the imported session like any cookie login.
+    fn login_browser(&self, username: &str, password: &str) -> Result<LoginResponse> {
+        let login_page = "https://www.instagram.com/accounts/login/";
+        self.http.web_page(login_page)?;
+
+        let csrf = match self
+            .cookie_jar()
+            .get_for_host("csrftoken", "www.instagram.com")
+            .map(str::to_string)
+        {
+            Some(token) => token,
+            None => {
+                // Instagram validates CSRF as a double submit: the header must
+                // match the cookie, not any server-side state. If the login
+                // page set no cookie (redirect chains can drop Set-Cookie),
+                // mint one and send the same value back.
+                let token = random_hex(16);
+                self.cookie_jar()
+                    .set("csrftoken", &token, "instagram.com", "/");
+                token
+            }
+        };
+
+        let timestamp = now_secs();
+        let encrypted = self.http.encrypt_password(password, timestamp);
+        let form = vec![
+            ("username".to_string(), username.to_string()),
+            ("enc_password".to_string(), encrypted),
+            ("queryParams".to_string(), "{}".to_string()),
+            ("optIntoOneTap".to_string(), "false".to_string()),
+            ("stopDeletionNonce".to_string(), String::new()),
+            ("trustedDeviceRecords".to_string(), "{}".to_string()),
+            ("_csrftoken".to_string(), csrf),
+        ];
+        let value = self.http.web_request(
+            "POST",
+            "https://www.instagram.com/api/v1/web/accounts/login/ajax/",
+            &form,
+            login_page,
+        )?;
+        self.finish_web_login(value, username)
+    }
+
+    fn finish_web_login(&self, value: serde_json::Value, username: &str) -> Result<LoginResponse> {
+        if let Some(url) = value
+            .get("checkpoint_url")
+            .and_then(serde_json::Value::as_str)
+        {
+            return Err(Error::Challenge {
+                message: value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Instagram requires a security check")
+                    .to_string(),
+                url: Some(url.to_string()),
+            });
+        }
+
+        if value
+            .get("two_factor_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let info = value.get("two_factor_info");
+            let identifier = info
+                .and_then(|node| node.get("two_factor_identifier"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    value
+                        .get("two_factor_identifier")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .ok_or_else(|| Error::Parse("two-factor identifier missing".into()))?
+                .to_string();
+            let challenge_user = info
+                .and_then(|node| node.get("username"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(username)
+                .to_string();
+            *self.pending() = Some(PendingTwoFactor {
+                username: challenge_user.clone(),
+                identifier: identifier.clone(),
+                web: true,
+            });
+            return Ok(LoginResponse {
+                two_factor_required: true,
+                user: None,
+                identifier: Some(identifier),
+                username: Some(challenge_user),
+                message: value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+
+        let authenticated = value
+            .get("authenticated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !authenticated {
+            let message = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("Instagram rejected the login")
+                .to_string();
+            return Err(Error::Api {
+                message,
+                status: None,
+            });
+        }
+
+        let user = self.fetch_current_user()?;
+        self.complete_login(user.clone());
+        Ok(LoginResponse {
+            two_factor_required: false,
+            user: Some(user),
+            identifier: None,
+            username: Some(username.to_string()),
+            message: None,
+        })
+    }
+
     pub fn verify_two_factor(&self, code: &str) -> Result<LoginResponse> {
         let pending = self.pending().clone().ok_or(Error::NoPendingTwoFactor)?;
         let code = code.trim();
@@ -221,6 +369,10 @@ impl Engine {
             && code.chars().all(|c| c.is_ascii_alphanumeric());
         if !valid {
             return Err(Error::Invalid("enter the verification code".into()));
+        }
+
+        if pending.web {
+            return self.verify_browser_two_factor(&pending, code);
         }
 
         let form = vec![
@@ -247,18 +399,91 @@ impl Engine {
         Ok(response)
     }
 
+    fn verify_browser_two_factor(
+        &self,
+        pending: &PendingTwoFactor,
+        code: &str,
+    ) -> Result<LoginResponse> {
+        let login_page = "https://www.instagram.com/accounts/login/";
+        let csrf = self
+            .cookie_jar()
+            .get_for_host("csrftoken", "www.instagram.com")
+            .map(str::to_string)
+            .unwrap_or_else(|| random_hex(16));
+        let form = vec![
+            ("username".to_string(), pending.username.clone()),
+            ("identifier".to_string(), pending.identifier.clone()),
+            ("verificationCode".to_string(), code.to_string()),
+            ("queryParams".to_string(), "{}".to_string()),
+            ("_csrftoken".to_string(), csrf),
+        ];
+        let value = self.http.web_request(
+            "POST",
+            "https://www.instagram.com/api/v1/web/accounts/login/ajax/two_factor/",
+            &form,
+            login_page,
+        )?;
+
+        if value
+            .get("authenticated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let user = self.fetch_current_user()?;
+            self.complete_login(user.clone());
+            return Ok(LoginResponse {
+                two_factor_required: false,
+                user: Some(user),
+                identifier: None,
+                username: Some(pending.username.clone()),
+                message: None,
+            });
+        }
+
+        let message = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("the verification code was rejected")
+            .to_string();
+        Err(Error::Api {
+            message,
+            status: None,
+        })
+    }
+
+    fn fetch_current_user(&self) -> Result<UserSummary> {
+        let value = self.get(
+            "/accounts/current_user/",
+            vec![("edit".to_string(), "true".to_string())],
+        )?;
+        parse::current_user_from_value(value)
+    }
+
     /// Import an existing browser/app session. This is the reliable path on
     /// accounts with device verification: paste the `sessionid` cookie, the
     /// engine validates it against `current_user` and stores it.
     pub fn login_with_session(&self, raw_cookie: &str) -> Result<SessionInfo> {
         let session_id = normalize_session_id(raw_cookie)?;
+        let imported = cookie_pairs(raw_cookie);
         let previous = self.cookie_jar().clone();
         {
             let mut jar = self.cookie_jar();
             jar.clear();
-            jar.set("sessionid", &session_id, "i.instagram.com", "/");
-            jar.set("csrftoken", &random_hex(16), "i.instagram.com", "/");
-            jar.set("mid", &random_token(24), "i.instagram.com", "/");
+            jar.set("sessionid", &session_id, "instagram.com", "/");
+            for name in ["csrftoken", "ds_user_id", "mid", "ig_did", "rur"] {
+                if let Some((_, value)) = imported.iter().find(|(key, _)| key.as_str() == name) {
+                    if !value.is_empty() {
+                        jar.set(name, value, "instagram.com", "/");
+                    }
+                }
+            }
+            if jar.get("csrftoken").is_none() {
+                jar.set("csrftoken", &random_hex(16), "instagram.com", "/");
+            }
+            if jar.get("mid").is_none() {
+                jar.set("mid", &random_token(24), "instagram.com", "/");
+            }
         }
 
         let outcome = (|| -> Result<UserSummary> {
@@ -601,6 +826,19 @@ fn normalize_session_id(raw: &str) -> Result<String> {
     Ok(value.to_string())
 }
 
+/// Split a pasted cookie header into `(name, value)` pairs. Accepts both a
+/// bare `sessionid` value and a full `sessionid=...; csrftoken=...` string.
+fn cookie_pairs(raw: &str) -> Vec<(String, String)> {
+    raw.split(';')
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().trim_matches('"').to_string();
+            (!name.is_empty() && !value.is_empty()).then_some((name, value))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +872,48 @@ mod tests {
         assert_eq!(normalize_session_id(&id).unwrap(), id);
         assert!(normalize_session_id("short").is_err());
         assert!(normalize_session_id("has spaces in it and is long enough").is_err());
+    }
+
+    #[test]
+    fn splits_cookie_header_into_pairs() {
+        let pairs = cookie_pairs("sessionid=abc; csrftoken=def; ds_user_id=42");
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0], ("sessionid".to_string(), "abc".to_string()));
+        assert_eq!(pairs[1], ("csrftoken".to_string(), "def".to_string()));
+        assert_eq!(pairs[2], ("ds_user_id".to_string(), "42".to_string()));
+        assert!(cookie_pairs("just-a-token").is_empty());
+    }
+
+    #[test]
+    fn web_login_two_factor_hands_back_a_web_challenge() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().join("data"), root.path().join("cache")).unwrap();
+        let value = serde_json::json!({
+            "two_factor_required": true,
+            "two_factor_info": {
+                "two_factor_identifier": "tid-9",
+                "username": "olivia"
+            }
+        });
+        let response = engine.finish_web_login(value, "olivia").unwrap();
+        assert!(response.two_factor_required);
+        assert_eq!(response.identifier.as_deref(), Some("tid-9"));
+        let pending = engine.pending().clone().unwrap();
+        assert!(pending.web);
+        assert_eq!(pending.identifier, "tid-9");
+    }
+
+    #[test]
+    fn web_login_surfaces_checkpoint_as_challenge() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().join("data"), root.path().join("cache")).unwrap();
+        let value = serde_json::json!({
+            "message": "checkpoint_required",
+            "checkpoint_url": "https://www.instagram.com/challenge/"
+        });
+        assert!(matches!(
+            engine.finish_web_login(value, "olivia"),
+            Err(Error::Challenge { url: Some(_), .. })
+        ));
     }
 }

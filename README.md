@@ -105,7 +105,9 @@ scripts/check.sh    # fmt, clippy (deny warnings), tests
 - The Rust core builds on the host and all parser/settings/cookie tests pass.
 - The Android shell builds against SDK 35 / NDK 27.
 - Password login depends on Instagram accepting the browser password format
-  for the account. Accounts with device verification should use the
+  for the account. The engine first tries the mobile endpoint, then falls back
+  to the web AJAX login, which is the path that survives the current
+  `needs_upgrade` gate. Accounts with device verification should still use the
   `sessionid` cookie path, which is the most reliable route.
 - Instagram's private API is undocumented and changes. Parsing is intentionally
   tolerant (every field optional, unknown fields ignored), but a server-side

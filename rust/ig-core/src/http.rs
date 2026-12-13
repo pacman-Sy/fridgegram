@@ -30,7 +30,9 @@ impl Default for ClientConfig {
         Self {
             base_url: "https://i.instagram.com/api/v1".into(),
             host: "i.instagram.com".into(),
-            user_agent: "Instagram 361.0.0.36.95 Android (34/14; 440dpi; 1080x2400; samsung; SM-S921B; e3q; exynos2400; en_US; 678900000)".into(),
+            // Current Android profile. Instagram rejects clients below its
+            // minimum version with `needs_upgrade`; bump this pair together.
+            user_agent: "Instagram 449.0.0.52.84 Android (34/14; 480dpi; 1344x2992; Google/google; Pixel 8 Pro; husky; husky; en_US; 1079242191)".into(),
             app_id: "567067343352427".into(),
             locale: "en_US".into(),
             signer: None,
@@ -38,6 +40,12 @@ impl Default for ClientConfig {
         }
     }
 }
+
+/// Browser identity for the web login fallback. The private mobile login
+/// endpoint is gated behind Instagram's CAA/bloks flow; the web AJAX endpoint
+/// still accepts the documented `enc_password` form and sets `sessionid`.
+const WEB_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub(crate) struct HttpClient {
     agent: ureq::Agent,
@@ -134,6 +142,102 @@ impl HttpClient {
         self.finish(response)
     }
 
+    /// Browser-context request against `www.instagram.com`. Used only for the
+    /// web login fallback: it shares the cookie jar, sends the AJAX headers the
+    /// login endpoint expects, and never attaches the mobile app headers.
+    pub(crate) fn web_request(
+        &self,
+        method: &str,
+        url: &str,
+        form: &[(String, String)],
+        referer: &str,
+    ) -> Result<Value> {
+        if !url.starts_with("https://www.instagram.com/") {
+            return Err(Error::Invalid("web request host rejected".into()));
+        }
+        let host = host_of(url);
+        let (csrf, cookie_header) = {
+            let jar = self.jar();
+            (
+                jar.get_for_host("csrftoken", host).map(str::to_string),
+                jar.header_for(host),
+            )
+        };
+
+        let mut request = self.agent.request(method, url);
+        request = request
+            .set("User-Agent", WEB_USER_AGENT)
+            .set("X-IG-App-ID", &self.config.app_id)
+            .set("X-Instagram-AJAX", "1")
+            .set("X-Requested-With", "XMLHttpRequest")
+            .set("Origin", "https://www.instagram.com")
+            .set("Referer", referer)
+            .set("Accept", "*/*")
+            .set("Accept-Language", &self.config.locale);
+        if let Some(csrf) = csrf.as_deref() {
+            request = request.set("X-CSRFToken", csrf);
+        }
+        if let Some(cookie) = cookie_header.as_deref() {
+            request = request.set("Cookie", cookie);
+        }
+
+        let result = if form.is_empty() {
+            request.call()
+        } else {
+            request
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_string(&encode_form(form))
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(Error::Network(transport.to_string()))
+            }
+        };
+        self.finish_for(response, host)
+    }
+
+    /// GET an HTML page in the browser context and discard the body. The login
+    /// page is the only consumer; it exists to seed the CSRF cookie.
+    pub(crate) fn web_page(&self, url: &str) -> Result<()> {
+        if !url.starts_with("https://www.instagram.com/") {
+            return Err(Error::Invalid("web request host rejected".into()));
+        }
+        let host = host_of(url);
+        let cookie_header = self.jar().header_for(host);
+        let mut request = self.agent.get(url);
+        request = request
+            .set("User-Agent", WEB_USER_AGENT)
+            .set("Accept", "text/html,application/xhtml+xml")
+            .set("Accept-Language", &self.config.locale);
+        if let Some(cookie) = cookie_header.as_deref() {
+            request = request.set("Cookie", cookie);
+        }
+        let result = request.call();
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(Error::Network(transport.to_string()))
+            }
+        };
+        let status = response.status();
+        let set_cookies: Vec<String> = response
+            .all("set-cookie")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.jar().ingest(host, &set_cookies);
+        if status >= 400 {
+            return Err(Error::Http {
+                status,
+                message: "login page failed".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let safe = (url.starts_with("https://") || url.starts_with("http://"))
             && url.len() <= 4096
@@ -182,13 +286,17 @@ impl HttpClient {
     }
 
     fn finish(&self, response: ureq::Response) -> Result<Value> {
+        self.finish_for(response, &self.config.host)
+    }
+
+    fn finish_for(&self, response: ureq::Response, host: &str) -> Result<Value> {
         let status = response.status();
         let set_cookies: Vec<String> = response
             .all("set-cookie")
             .into_iter()
             .map(str::to_string)
             .collect();
-        self.jar().ingest(&self.config.host, &set_cookies);
+        self.jar().ingest(host, &set_cookies);
 
         let text = read_limited(response.into_reader(), MAX_JSON_BYTES)?;
         let trimmed = text.trim();
@@ -213,6 +321,14 @@ fn read_limited<R: Read>(reader: R, limit: u64) -> Result<String> {
         return Err(Error::Parse("response body exceeds ceiling".into()));
     }
     String::from_utf8(bytes).map_err(|_| Error::Parse("response body is not UTF-8".into()))
+}
+
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    rest.split(['/', '?', '#'])
+        .next()
+        .filter(|host| !host.is_empty())
+        .unwrap_or("www.instagram.com")
 }
 
 fn extract_message(value: &Value) -> Option<String> {
@@ -312,6 +428,18 @@ mod tests {
     fn reads_login_required_as_auth() {
         let value = serde_json::json!({"message": "login_required", "status": "fail"});
         assert!(matches!(check_api_status(value), Err(Error::AuthRequired)));
+    }
+
+    #[test]
+    fn extracts_host_from_web_urls() {
+        assert_eq!(
+            host_of("https://www.instagram.com/api/v1/web/accounts/login/ajax/"),
+            "www.instagram.com"
+        );
+        assert_eq!(
+            host_of("https://i.instagram.com/api/v1/"),
+            "i.instagram.com"
+        );
     }
 
     #[test]

@@ -8,7 +8,10 @@ below is what the client actually calls and what it does with the response.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/accounts/login/` | Password login; may return `two_factor_required` |
+| POST | `/accounts/login/` | Legacy mobile login; falls back to the web endpoint when Instagram answers `needs_upgrade` |
+| GET | `https://www.instagram.com/accounts/login/` | Seeds the CSRF cookie for the web login fallback |
+| POST | `https://www.instagram.com/api/v1/web/accounts/login/ajax/` | Browser password login; sets `sessionid` |
+| POST | `https://www.instagram.com/api/v1/web/accounts/login/ajax/two_factor/` | Browser two-factor verification |
 | POST | `/accounts/two_factor_login/` | Submit the verification code |
 | GET | `/accounts/current_user/` | Validate a session and fetch the current user |
 | GET | `/feed/timeline/` | Home feed; first page asks for `pagination_source=following` |
@@ -23,6 +26,27 @@ below is what the client actually calls and what it does with the response.
 | GET | `/feed/user/{id}/` | A user's posts |
 | POST | `/friendships/create/{id}/`, `/destroy/{id}/` | Follow / unfollow |
 | GET | `/users/search/` | Account search |
+
+## Login
+
+Instagram's private mobile login moved behind its CAA/bloks flow in late 2026.
+The legacy `/accounts/login/` call now answers `needs_upgrade` for older app
+profiles before it even checks the password. Fridgegram handles it in two ways:
+
+1. **Web login fallback.** When the mobile call fails, the engine drives the
+   browser AJAX endpoint (`www.instagram.com/api/v1/web/accounts/login/ajax/`)
+   with the documented `enc_password` form, receives `sessionid`, and validates
+   it through the mobile `accounts/current_user` endpoint. Two-factor is
+   answered on the matching web endpoint.
+2. **Session-cookie import.** Pasting a `sessionid` (or a full
+   `sessionid=...; csrftoken=...` header) from a browser session skips password
+   login entirely. This remains the most reliable route for accounts with
+   device verification.
+
+The mobile user agent in `ClientConfig::default` carries the current app
+version; Instagram enforces a minimum version, so keep it in step with a
+released app profile when the API starts returning `needs_upgrade` for feed
+requests too.
 
 ## Headers
 

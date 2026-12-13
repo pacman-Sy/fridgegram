@@ -39,6 +39,22 @@ impl CookieJar {
             .map(|c| c.value.as_str())
     }
 
+    /// Value of `name` that would actually be sent to `host`, respecting the
+    /// cookie domain scope. Needed when a jar holds several `csrftoken`s for
+    /// different Instagram hosts.
+    pub fn get_for_host(&self, name: &str, host: &str) -> Option<&str> {
+        let host = normalize_domain(host);
+        let now = now_secs();
+        self.cookies
+            .iter()
+            .find(|c| {
+                c.name == name
+                    && domain_matches(&host, &c.domain)
+                    && c.expires_at.map(|e| e > now).unwrap_or(true)
+            })
+            .map(|c| c.value.as_str())
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
