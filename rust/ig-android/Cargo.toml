@@ -1,0 +1,18 @@
+[package]
+name = "ig-android"
+description = "JNI bridge between the Fridgegram Android shell and ig-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "ig_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+ig-core = { path = "../ig-core" }
+serde.workspace = true
+serde_json.workspace = true
+jni = "0.21"

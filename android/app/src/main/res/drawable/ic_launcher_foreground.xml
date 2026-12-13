@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Fridge outline with a single shelf line and a handle dot. -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F2F2F2"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M36,26 L72,26 A4,4 0 0 1 76,30 L76,78 A4,4 0 0 1 72,82 L36,82 A4,4 0 0 1 32,78 L32,30 A4,4 0 0 1 36,26 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F2F2F2"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M32,46 L76,46" />
+    <path
+        android:fillColor="#F2F2F2"
+        android:pathData="M70,34 m-3,0 a3,3 0 1 0 6,0 a3,3 0 1 0 -6,0" />
+</vector>

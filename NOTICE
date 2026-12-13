@@ -1,0 +1,18 @@
+Fridgegram
+==========
+
+An independent Rust/Android client for the Instagram private API, with a
+de-addicted surface set: following-only feed, no Reels, no Explore, no ads.
+
+Product inspiration: FeurStagram (https://github.com/jean-voila/FeurStagram),
+GPL-3.0, which patches the official APK to remove the endless feed, Reels,
+Explore and ads. Fridgegram implements the same philosophy from scratch in
+Rust; it is not a fork, contains no FeurStagram code, and is not affiliated
+with that project, Instagram or Meta.
+
+The content-filter paths and feature ideas (following-feed pagination header,
+feed-unit filtering, ghost story views, monochrome settings) follow FeurStagram's
+public documentation. Fridgegram is licensed GPL-3.0-or-later in part to stay
+compatible with that ecosystem.
+
+Instagram is a trademark of Meta Platforms, Inc. This project is unofficial.

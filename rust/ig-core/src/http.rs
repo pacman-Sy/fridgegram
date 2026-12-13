@@ -1,0 +1,335 @@
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::cookies::CookieJar;
+use crate::error::{Error, Result};
+use crate::signer::{BrowserPassword, PasswordEncryptor, RequestSigner};
+use crate::util::{encode_form, encode_query};
+
+const MAX_JSON_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Transport configuration. The values in `default` are account/version
+/// material: when Instagram starts rejecting the client, bump the user agent
+/// here and refill the signer seam, no call sites change.
+pub struct ClientConfig {
+    pub base_url: String,
+    pub host: String,
+    pub user_agent: String,
+    pub app_id: String,
+    pub locale: String,
+    pub signer: Option<Arc<dyn RequestSigner>>,
+    pub encryptor: Arc<dyn PasswordEncryptor>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://i.instagram.com/api/v1".into(),
+            host: "i.instagram.com".into(),
+            user_agent: "Instagram 361.0.0.36.95 Android (34/14; 440dpi; 1080x2400; samsung; SM-S921B; e3q; exynos2400; en_US; 678900000)".into(),
+            app_id: "567067343352427".into(),
+            locale: "en_US".into(),
+            signer: None,
+            encryptor: Arc::new(BrowserPassword::default()),
+        }
+    }
+}
+
+pub(crate) struct HttpClient {
+    agent: ureq::Agent,
+    config: Arc<ClientConfig>,
+    cookies: Arc<Mutex<CookieJar>>,
+}
+
+impl HttpClient {
+    pub(crate) fn new(config: Arc<ClientConfig>, cookies: Arc<Mutex<CookieJar>>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        Self {
+            agent,
+            config,
+            cookies,
+        }
+    }
+
+    pub(crate) fn cookies(&self) -> &Arc<Mutex<CookieJar>> {
+        &self.cookies
+    }
+
+    pub(crate) fn encrypt_password(&self, password: &str, timestamp: i64) -> String {
+        self.config.encryptor.encrypt(password, timestamp)
+    }
+
+    pub(crate) fn request(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(String, String)],
+        form: &[(String, String)],
+        extra_headers: &[(String, String)],
+    ) -> Result<Value> {
+        let method = method.to_ascii_uppercase();
+        let method = method.as_str();
+        let base = self.config.base_url.trim_end_matches('/');
+        let mut url = format!("{base}{path}");
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&encode_query(query));
+        }
+        let body = if form.is_empty() {
+            None
+        } else {
+            Some(encode_form(form))
+        };
+
+        let csrf = self.jar().get("csrftoken").map(str::to_string);
+        let cookie_header = self.jar().header_for(&self.config.host);
+
+        let mut request = self.agent.request(method, &url);
+        request = request
+            .set("User-Agent", &self.config.user_agent)
+            .set("X-IG-App-ID", &self.config.app_id)
+            .set("X-IG-Capabilities", "3brTvw==")
+            .set("X-IG-Connection-Type", "WIFI")
+            .set("X-IG-Bandwidth-TotalBytes-B", "5000000")
+            .set("X-IG-Bandwidth-TotalTime-MS", "2000")
+            .set("X-IG-Bandwidth-Speed-KBPS", "2500")
+            .set("X-ASBD-ID", "198387")
+            .set("X-IG-WWW-Claim", "0")
+            .set("Accept", "application/json")
+            .set("Accept-Language", &self.config.locale);
+        if let Some(csrf) = csrf.as_deref() {
+            request = request.set("X-CSRFToken", csrf);
+        }
+        if let Some(cookie) = cookie_header.as_deref() {
+            request = request.set("Cookie", cookie);
+        }
+        for (name, value) in extra_headers {
+            request = request.set(name, value);
+        }
+        if let Some(signer) = self.config.signer.as_deref() {
+            if let Some(signature) = signer.sign(method, path, body.as_deref()) {
+                request = request.set(&signature.header, &signature.value);
+            }
+        }
+
+        let result = match body.as_deref() {
+            Some(body) => request
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_string(body),
+            None => request.call(),
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(Error::Network(transport.to_string()))
+            }
+        };
+        self.finish(response)
+    }
+
+    pub(crate) fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let safe = (url.starts_with("https://") || url.starts_with("http://"))
+            && url.len() <= 4096
+            && !url.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0);
+        if !safe {
+            return Err(Error::Invalid("image url rejected".into()));
+        }
+        let result = self
+            .agent
+            .get(url)
+            .set("User-Agent", &self.config.user_agent)
+            .set("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.5")
+            .call();
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(Error::Network(transport.to_string()))
+            }
+        };
+        let status = response.status();
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(Error::Image("image exceeds size ceiling".into()));
+        }
+        if status >= 400 {
+            return Err(Error::Http {
+                status,
+                message: "image fetch failed".into(),
+            });
+        }
+        if bytes.is_empty() {
+            return Err(Error::Image("empty image response".into()));
+        }
+        Ok(bytes)
+    }
+
+    fn jar(&self) -> std::sync::MutexGuard<'_, CookieJar> {
+        self.cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn finish(&self, response: ureq::Response) -> Result<Value> {
+        let status = response.status();
+        let set_cookies: Vec<String> = response
+            .all("set-cookie")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.jar().ingest(&self.config.host, &set_cookies);
+
+        let text = read_limited(response.into_reader(), MAX_JSON_BYTES)?;
+        let trimmed = text.trim();
+        let value = if trimmed.is_empty() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_str(trimmed)
+                .map_err(|error| Error::Parse(format!("http {status}: invalid JSON: {error}")))?
+        };
+
+        if status >= 400 {
+            return Err(map_http_error(status, &value, trimmed));
+        }
+        check_api_status(value)
+    }
+}
+
+fn read_limited<R: Read>(reader: R, limit: u64) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::Parse("response body exceeds ceiling".into()));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Parse("response body is not UTF-8".into()))
+}
+
+fn extract_message(value: &Value) -> Option<String> {
+    for key in ["message", "error_type", "error", "detail"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn checkpoint_url(value: &Value) -> Option<String> {
+    value
+        .get("checkpoint_url")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|url| !url.trim().is_empty())
+}
+
+fn check_api_status(value: Value) -> Result<Value> {
+    if value
+        .get("require_login")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(Error::AuthRequired);
+    }
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let failed = status.eq_ignore_ascii_case("fail") || status.eq_ignore_ascii_case("error");
+    let message = extract_message(&value);
+    let needs_challenge = checkpoint_url(&value).is_some()
+        || message
+            .as_deref()
+            .map(|text| text.contains("challenge_required") || text.contains("checkpoint"))
+            .unwrap_or(false);
+
+    if failed || needs_challenge {
+        if let Some(url) = checkpoint_url(&value) {
+            return Err(Error::Challenge {
+                message: message.unwrap_or_else(|| "Instagram requires a security check".into()),
+                url: Some(url),
+            });
+        }
+        let message = message.unwrap_or_else(|| "request failed".into());
+        if message == "login_required" || message == "user_required" {
+            return Err(Error::AuthRequired);
+        }
+        if message.contains("challenge_required") || message.contains("checkpoint") {
+            return Err(Error::Challenge { message, url: None });
+        }
+        return Err(Error::Api {
+            message,
+            status: None,
+        });
+    }
+    Ok(value)
+}
+
+fn map_http_error(status: u16, value: &Value, raw: &str) -> Error {
+    let message = extract_message(value).unwrap_or_else(|| {
+        let text = raw.trim();
+        if text.is_empty() {
+            "request failed".to_string()
+        } else {
+            text.chars().take(300).collect()
+        }
+    });
+    if let Some(url) = checkpoint_url(value) {
+        return Error::Challenge {
+            message,
+            url: Some(url),
+        };
+    }
+    if status == 401 || message == "login_required" || message == "user_required" {
+        return Error::AuthRequired;
+    }
+    if message.contains("challenge_required") || message.contains("checkpoint") {
+        return Error::Challenge { message, url: None };
+    }
+    Error::Api {
+        message,
+        status: Some(status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_login_required_as_auth() {
+        let value = serde_json::json!({"message": "login_required", "status": "fail"});
+        assert!(matches!(check_api_status(value), Err(Error::AuthRequired)));
+    }
+
+    #[test]
+    fn reads_checkpoint_as_challenge() {
+        let value = serde_json::json!({
+            "message": "checkpoint_required",
+            "checkpoint_url": "https://i.instagram.com/challenge/",
+            "status": "fail"
+        });
+        assert!(matches!(
+            check_api_status(value),
+            Err(Error::Challenge { url: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn passes_ok_through() {
+        let value = serde_json::json!({"status": "ok", "items": []});
+        assert!(check_api_status(value).is_ok());
+    }
+}
