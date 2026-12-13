@@ -28,6 +28,10 @@ struct DeviceProfile {
     phone_id: String,
     guid: String,
     adid: String,
+    /// Stable identifier for the X-Pigeon-Session-Id header. Instagram uses it
+    /// to group a client's requests; changing it mid-session looks like a new
+    /// device and gets auth calls refused.
+    pigeon_session: String,
 }
 
 impl DeviceProfile {
@@ -38,6 +42,7 @@ impl DeviceProfile {
             phone_id: Uuid::new_v4().to_string(),
             guid: Uuid::new_v4().to_string(),
             adid: Uuid::new_v4().to_string(),
+            pigeon_session: Uuid::new_v4().to_string(),
         }
     }
 
@@ -47,6 +52,7 @@ impl DeviceProfile {
             && self.phone_id.trim().is_empty()
             && self.guid.trim().is_empty()
             && self.adid.trim().is_empty()
+            && self.pigeon_session.trim().is_empty()
     }
 }
 
@@ -98,11 +104,17 @@ impl Engine {
             device: stored_device,
         } = persisted;
 
-        let device = if stored_device.is_empty() {
+        let mut device = if stored_device.is_empty() {
             DeviceProfile::generate()
         } else {
             stored_device
         };
+        // Sessions persisted before this field existed get an identity now;
+        // a hot-swapped pigeon id on every request is worse than a fresh one
+        // once.
+        if device.pigeon_session.trim().is_empty() {
+            device.pigeon_session = Uuid::new_v4().to_string();
+        }
         let settings = Settings::load(&data_dir);
         let cookies = Arc::new(Mutex::new(stored_cookies));
         {
@@ -206,9 +218,10 @@ impl Engine {
             ),
             ("waterfall_id".to_string(), Uuid::new_v4().to_string()),
         ];
+        let headers = self.device_headers();
         let value = self
             .http
-            .request("POST", "/accounts/login/", &[], &form, &[])?;
+            .request("POST", "/accounts/login/", &[], &form, &headers)?;
         let response = parse::login_from_value(value)?;
 
         if response.two_factor_required {
@@ -585,7 +598,9 @@ impl Engine {
                 }
             }
         }
-        let value = self.http.request("GET", path, &query, &[], &extra)?;
+        let mut headers = self.device_headers();
+        headers.append(&mut extra);
+        let value = self.http.request("GET", path, &query, &[], &headers)?;
         parse::timeline_from_value(value, &settings)
     }
 
@@ -756,12 +771,65 @@ impl Engine {
     }
 
     fn get(&self, path: &str, query: Vec<(String, String)>) -> Result<serde_json::Value> {
-        self.http.request("GET", path, &query, &[], &[])
+        let headers = self.device_headers();
+        self.http.request("GET", path, &query, &[], &headers)
     }
 
     fn post(&self, path: &str, form: Vec<(String, String)>) -> Result<serde_json::Value> {
         let form = self.with_common(form);
-        self.http.request("POST", path, &[], &form, &[])
+        let headers = self.device_headers();
+        self.http.request("POST", path, &[], &form, &headers)
+    }
+
+    /// Headers the mobile API expects from a real app install. The session
+    /// cookie alone is not enough: `accounts/current_user` and the feed answer
+    /// `status: fail` with an empty message when the device identity headers
+    /// are missing, which surfaces as a bare "api error".
+    fn device_headers(&self) -> Vec<(String, String)> {
+        let mid = self
+            .cookie_jar()
+            .get("mid")
+            .map(str::to_string)
+            .unwrap_or_default();
+        let user_id = self
+            .state()
+            .user
+            .as_ref()
+            .map(|user| user.id.clone())
+            .unwrap_or_default();
+        let intended = if user_id.is_empty() {
+            "0".to_string()
+        } else {
+            user_id.clone()
+        };
+        vec![
+            ("X-IG-App-Locale".into(), "en_US".into()),
+            ("X-IG-Device-Locale".into(), "en_US".into()),
+            ("X-IG-Mapped-Locale".into(), "en_US".into()),
+            (
+                "X-Pigeon-Session-Id".into(),
+                self.device.pigeon_session.clone(),
+            ),
+            (
+                "X-Pigeon-Rawclienttime".into(),
+                format!("{}.000", now_secs()),
+            ),
+            ("X-IG-Device-ID".into(), self.device.uuid.clone()),
+            ("X-IG-Family-Device-ID".into(), self.device.phone_id.clone()),
+            ("X-IG-Android-ID".into(), self.device.device_id.clone()),
+            ("X-Mid".into(), mid),
+            ("X-IG-Timezone-Offset".into(), "0".into()),
+            ("X-IG-App-Startup-Country".into(), "US".into()),
+            (
+                "X-Bloks-Version-Id".into(),
+                "799db3e387d7a21a19c72918b8698b6cd28a1516ade363792c100ed45a0f9f0b".into(),
+            ),
+            ("X-Bloks-Is-Layout-RTL".into(), "false".into()),
+            ("X-Bloks-Is-Panorama-Enabled".into(), "true".into()),
+            ("Priority".into(), "u=3".into()),
+            ("IG-INTENDED-USER-ID".into(), intended),
+            ("X-IG-Capabilities".into(), "3brTv10=".into()),
+        ]
     }
 
     fn persist(&self) -> Result<()> {
@@ -860,6 +928,23 @@ mod tests {
 
         let reloaded = Engine::new(data, cache).unwrap();
         assert_eq!(reloaded.settings(), settings);
+    }
+
+    #[test]
+    fn device_headers_carry_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().join("data"), root.path().join("cache")).unwrap();
+        let headers = engine.device_headers();
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert!(!get("X-IG-Device-ID").unwrap_or_default().is_empty());
+        assert!(!get("X-Mid").unwrap_or_default().is_empty());
+        assert!(!get("X-Pigeon-Session-Id").unwrap_or_default().is_empty());
+        assert_eq!(get("IG-INTENDED-USER-ID").as_deref(), Some("0"));
     }
 
     #[test]
