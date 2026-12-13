@@ -41,6 +41,12 @@ import kotlinx.coroutines.isActive
 
 private const val LOGIN_URL = "https://www.instagram.com/accounts/login/"
 private const val WEB_ORIGIN = "https://www.instagram.com"
+private const val CHROME_MOBILE_UA =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+private const val CHROME_DESKTOP_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 /**
  * In-app browser login. The user signs in on the real Instagram page inside a
@@ -54,6 +60,7 @@ fun BrowserLoginScreen(viewModel: AppViewModel, onClose: () -> Unit) {
     var capturedHeader by remember { mutableStateOf<String?>(null) }
     var capturedSession by remember { mutableStateOf<String?>(null) }
     var attempted by remember { mutableStateOf<String?>(null) }
+    var desktopTried by remember { mutableStateOf(false) }
     // A sessionid that already existed when the screen opened (previous login
     // in the embedded browser) is not auto-imported; only a fresh one is.
     val baseline = remember { cookieValue("sessionid") }
@@ -67,6 +74,12 @@ fun BrowserLoginScreen(viewModel: AppViewModel, onClose: () -> Unit) {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            // Instagram hides the login form from embedded webviews: the stock
+            // WebView UA carries the `wv` token and the page renders only the
+            // logo. Present as a plain Chrome tab instead.
+            settings.userAgentString = CHROME_MOBILE_UA
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -92,6 +105,22 @@ fun BrowserLoginScreen(viewModel: AppViewModel, onClose: () -> Unit) {
                         url.contains("/two_factor") -> "two-factor — enter the code in the page"
                         url.contains("/accounts/login") -> "sign in with your account"
                         else -> "signed in — capturing session"
+                    }
+                    // A page with no input elements means Instagram served the
+                    // stripped shell it uses for unknown clients. Fall back to
+                    // the desktop surface once, which always renders the form.
+                    if (!desktopTried && url?.contains("/accounts/login") == true) {
+                        view?.evaluateJavascript(
+                            "(function(){return document.querySelectorAll('input').length})()",
+                        ) { result ->
+                            val fields = result.trim('"').toIntOrNull() ?: 0
+                            if (fields == 0) {
+                                desktopTried = true
+                                status = "retrying with the desktop login page"
+                                view.settings.userAgentString = CHROME_DESKTOP_UA
+                                view.loadUrl(LOGIN_URL)
+                            }
+                        }
                     }
                 }
 
@@ -218,6 +247,8 @@ fun BrowserLoginScreen(viewModel: AppViewModel, onClose: () -> Unit) {
                         capturedHeader = null
                         capturedSession = null
                         attempted = null
+                        desktopTried = false
+                        webView.settings.userAgentString = CHROME_MOBILE_UA
                         status = "sign in with your account"
                         webView.loadUrl(LOGIN_URL)
                     },
