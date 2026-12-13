@@ -85,6 +85,14 @@ Output: `android/app/build/outputs/apk/debug/app-debug.apk`.
 The script builds `ig_android` for `arm64-v8a`, `armeabi-v7a` and `x86_64`,
 copies the libraries into `android/app/src/main/jniLibs/`, then runs Gradle.
 
+### CI
+
+Every push to `main` and every pull request builds both APKs on GitHub Actions
+(`.github/workflows/android.yml`) and uploads them as the `fridgegram-apks`
+artifact. Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds
+the same APKs and attaches them to that GitHub release. The workflows are the
+canonical build; the local script stays for quick iteration.
+
 ### Install
 
 ```bash
