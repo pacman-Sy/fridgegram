@@ -17,6 +17,7 @@ use crate::util::{
 };
 
 const SESSION_FILE: &str = "session.json";
+const BLOKS_VERSION: &str = "799db3e387d7a21a19c72918b8698b6cd28a1516ade363792c100ed45a0f9f0b";
 const SESSION_FILE_CEILING: u64 = 512 * 1024;
 const MAX_PAGE: u32 = 30;
 
@@ -607,8 +608,66 @@ impl Engine {
         }
         let mut headers = self.device_headers();
         headers.append(&mut extra);
+        if path == "/feed/timeline/" {
+            // The mobile timeline is a POST carrying a JSON document; a GET is
+            // answered with "Method not allowed".
+            headers.push(("X-Ads-Opt-Out".to_string(), "0".to_string()));
+            headers.push(("X-DEVICE-ID".to_string(), self.device.uuid.clone()));
+            headers.push(("X-CM-Bandwidth-KBPS".to_string(), "-1.000".to_string()));
+            headers.push(("X-CM-Latency".to_string(), "3".to_string()));
+            let body = self.timeline_body(cursor, following_header && settings.following_only);
+            let value = self.http.post_raw(path, &body, &headers)?;
+            return parse::timeline_from_value(value, &settings);
+        }
         let value = self.http.request("GET", path, &query, &[], &headers)?;
         parse::timeline_from_value(value, &settings)
+    }
+
+    fn timeline_body(&self, cursor: Option<&str>, following: bool) -> String {
+        let now_ms = now_secs() * 1000;
+        let stamp = now_ms.to_string();
+        let mut data = serde_json::json!({
+            "app_start_time": stamp,
+            "has_camera_permission": "1",
+            "feed_view_info": "[]",
+            "client_recorded_request_time_ms": stamp,
+            "client_seen_store_media_list": "",
+            "client_view_state_media_list": "[]",
+            "device_timezone_name": "UTC",
+            "feed_reshare_info": "",
+            "phone_id": self.device.phone_id.clone(),
+            "battery_level": 100,
+            "timezone_offset": "0",
+            "device_id": self.device.uuid.clone(),
+            "include_attribution_ui_data": "true",
+            "push_disabled": "false",
+            "request_id": Uuid::new_v4().to_string(),
+            "request_build_time": stamp,
+            "_uuid": self.device.uuid.clone(),
+            "is_charging": 0,
+            "is_dark_mode": 1,
+            "will_sound_on": 0,
+            "session_id": self.device.guid.clone(),
+            "session_level_signals": "{}",
+            "bloks_versioning_id": BLOKS_VERSION,
+            "is_pull_to_refresh": "0",
+        });
+        match cursor.filter(|value| !value.trim().is_empty()) {
+            Some(cursor) => {
+                data["max_id"] = serde_json::Value::String(cursor.to_string());
+                data["reason"] = serde_json::Value::String("pagination".into());
+                data["organic_realtime_information"] = serde_json::Value::String("[]".into());
+            }
+            None => {
+                data["reason"] = serde_json::Value::String("cold_start_fetch".into());
+                if following {
+                    // Same de-addiction hook as before: ask the server for the
+                    // chronological following feed on the first fetch.
+                    data["pagination_source"] = serde_json::Value::String("following".into());
+                }
+            }
+        }
+        data.to_string()
     }
 
     pub fn stories(&self) -> Result<Vec<StoryReel>> {
@@ -831,10 +890,7 @@ impl Engine {
             ("X-Mid".into(), mid),
             ("X-IG-Timezone-Offset".into(), "0".into()),
             ("X-IG-App-Startup-Country".into(), "US".into()),
-            (
-                "X-Bloks-Version-Id".into(),
-                "799db3e387d7a21a19c72918b8698b6cd28a1516ade363792c100ed45a0f9f0b".into(),
-            ),
+            ("X-Bloks-Version-Id".into(), BLOKS_VERSION.into()),
             ("X-Bloks-Is-Layout-RTL".into(), "false".into()),
             ("X-Bloks-Is-Panorama-Enabled".into(), "true".into()),
             ("Priority".into(), "u=3".into()),
@@ -996,6 +1052,21 @@ mod tests {
 
         let reloaded = Engine::new(data, cache).unwrap();
         assert_eq!(reloaded.settings(), settings);
+    }
+
+    #[test]
+    fn timeline_body_requests_following_feed() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().join("data"), root.path().join("cache")).unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(&engine.timeline_body(None, true)).unwrap();
+        assert_eq!(first["pagination_source"], "following");
+        assert_eq!(first["reason"], "cold_start_fetch");
+        let next: serde_json::Value =
+            serde_json::from_str(&engine.timeline_body(Some("abc"), true)).unwrap();
+        assert_eq!(next["reason"], "pagination");
+        assert_eq!(next["max_id"], "abc");
+        assert!(next.get("pagination_source").is_none());
     }
 
     #[test]

@@ -82,7 +82,6 @@ impl HttpClient {
         extra_headers: &[(String, String)],
     ) -> Result<Value> {
         let method = method.to_ascii_uppercase();
-        let method = method.as_str();
         let base = self.config.base_url.trim_end_matches('/');
         let mut url = format!("{base}{path}");
         if !query.is_empty() {
@@ -94,11 +93,45 @@ impl HttpClient {
         } else {
             Some(encode_form(form))
         };
+        self.execute(
+            &method,
+            &url,
+            body.as_deref(),
+            "application/x-www-form-urlencoded",
+            extra_headers,
+        )
+    }
 
+    /// POST a raw body to a mobile endpoint. The timeline feed takes a JSON
+    /// document sent with the form content type, matching the app.
+    pub(crate) fn post_raw(
+        &self,
+        path: &str,
+        body: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<Value> {
+        let url = format!("{}{}", self.config.base_url.trim_end_matches('/'), path);
+        self.execute(
+            "POST",
+            &url,
+            Some(body),
+            "application/x-www-form-urlencoded; charset=UTF-8",
+            extra_headers,
+        )
+    }
+
+    fn execute(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+        content_type: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<Value> {
         let csrf = self.jar().get("csrftoken").map(str::to_string);
         let cookie_header = self.jar().header_for(&self.config.host);
 
-        let mut request = self.agent.request(method, &url);
+        let mut request = self.agent.request(method, url);
         request = request
             .set("User-Agent", &self.config.user_agent)
             .set("X-IG-App-ID", &self.config.app_id)
@@ -121,15 +154,13 @@ impl HttpClient {
             request = request.set(name, value);
         }
         if let Some(signer) = self.config.signer.as_deref() {
-            if let Some(signature) = signer.sign(method, path, body.as_deref()) {
+            if let Some(signature) = signer.sign(method, url, body) {
                 request = request.set(&signature.header, &signature.value);
             }
         }
 
-        let result = match body.as_deref() {
-            Some(body) => request
-                .set("Content-Type", "application/x-www-form-urlencoded")
-                .send_string(body),
+        let result = match body {
+            Some(body) => request.set("Content-Type", content_type).send_string(body),
             None => request.call(),
         };
         let response = match result {
