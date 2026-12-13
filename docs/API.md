@@ -52,7 +52,10 @@ requests too.
 
 Every request carries the app identity headers (`X-IG-App-ID`, capabilities,
 bandwidth hints), a pinned `User-Agent`, the cookie jar, and `X-CSRFToken` from
-the `csrftoken` cookie. The user agent is account/version material: when
+the `csrftoken` cookie. Once a session exists it also carries
+`Authorization: Bearer IGT:2:<base64 claim>` (built from `sessionid` and
+`ds_user_id`), which is how the mobile app authenticates; a bare `sessionid`
+cookie is treated as unauthenticated by several endpoints. The user agent is account/version material: when
 Instagram starts rejecting the client, update `ClientConfig::user_agent` in
 `rust/ig-core/src/http.rs`.
 
